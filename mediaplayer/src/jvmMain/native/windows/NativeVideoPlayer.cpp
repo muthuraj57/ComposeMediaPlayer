@@ -157,7 +157,10 @@ static HRESULT OpenMediaHLS(VideoPlayerInstance* pInstance, const wchar_t* url, 
 
     HRESULT hr = hls->Initialize(GetD3DDevice(), GetDXGIDeviceManager());
     if (SUCCEEDED(hr)) hr = hls->Open(url);
-    if (FAILED(hr)) return hr; // ComPtr releases on scope exit.
+    if (FAILED(hr)) {
+        hls->Close();
+        return hr;
+    }
 
     pInstance->pHLSPlayer       = hls;
     pInstance->bIsNetworkSource = true;
@@ -1001,7 +1004,8 @@ NATIVEVIDEOPLAYER_API void CloseMedia(VideoPlayerInstance* pInstance) {
     if (!pInstance) return;
 
     if (pInstance->pHLSPlayer) {
-        pInstance->pHLSPlayer.Reset(); // dtor handles Close()
+        pInstance->pHLSPlayer->Close();
+        pInstance->pHLSPlayer.Reset();
     }
 
     StopAudioThread(pInstance);

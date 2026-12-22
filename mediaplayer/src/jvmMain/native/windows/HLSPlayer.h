@@ -32,6 +32,8 @@ public:
 
     HRESULT Initialize(ID3D11Device* pDevice, IMFDXGIDeviceManager* pDXGIManager);
     HRESULT Open(const wchar_t* url, DWORD timeoutMs = 15000);
+    // Must be called before the last reference is dropped: the engine holds one on this object (its callback) until
+    // it is shut down, so Release() alone never gets to the destructor and the engine runs on.
     void    Close();
 
     HRESULT ReadFrame(BYTE** ppData, DWORD* pDataSize);

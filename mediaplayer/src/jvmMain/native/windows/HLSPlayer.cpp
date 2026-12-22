@@ -49,9 +49,15 @@ STDMETHODIMP HLSPlayer::EventNotify(DWORD event, DWORD_PTR param1, DWORD param2)
     switch (event) {
     case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
     case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE: {
-        if (m_pEngine) {
+        // Close() may take the engine away on another thread meanwhile.
+        ComPtr<IMFMediaEngineEx> engine;
+        {
+            VideoPlayerUtils::ScopedLock lock(m_cs);
+            engine = m_pEngine;
+        }
+        if (engine) {
             DWORD w = 0, h = 0;
-            m_pEngine->GetNativeVideoSize(&w, &h);
+            engine->GetNativeVideoSize(&w, &h);
             if (w > 0 && h > 0) {
                 VideoPlayerUtils::ScopedLock lock(m_cs);
                 m_nativeWidth  = w;
@@ -175,10 +181,12 @@ HRESULT HLSPlayer::Open(const wchar_t* url, DWORD timeoutMs) {
 }
 
 void HLSPlayer::Close() {
-    if (m_pEngine) {
-        m_pEngine->Shutdown();
-        m_pEngine.Reset();
+    ComPtr<IMFMediaEngineEx> engine;
+    {
+        VideoPlayerUtils::ScopedLock lock(m_cs);
+        engine.Swap(m_pEngine);
     }
+    if (engine) engine->Shutdown();
     ReleaseTextures();
 
     m_frameBuffer.clear();
@@ -186,7 +194,7 @@ void HLSPlayer::Close() {
 
     m_pContext.Reset();
     m_pDevice.Reset();
-    m_hReadyEvent.Reset();
+    // m_hReadyEvent stays until the destructor: an engine event may still be in EventNotify.
 
     m_nativeWidth = m_nativeHeight = 0;
     m_outputWidth = m_outputHeight = 0;
