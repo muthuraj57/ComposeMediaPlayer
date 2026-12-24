@@ -509,12 +509,13 @@ class LinuxVideoPlayerState : VideoPlayerState {
                 val ptr = playerPtr
                 if (ptr == 0L) return@withContext
 
+                // Read before the size and the copy: a frame stored meanwhile is then picked up by the next poll.
+                val frameSerial = LinuxNativeBridge.nGetFrameSerial(ptr)
+
                 val width = LinuxNativeBridge.nGetFrameWidth(ptr)
                 val height = LinuxNativeBridge.nGetFrameHeight(ptr)
                 if (width <= 0 || height <= 0) return@withContext
 
-                // Read before the copy: a frame stored meanwhile is then picked up by the next poll.
-                val frameSerial = LinuxNativeBridge.nGetFrameSerial(ptr)
                 if (!isPlaying && frameSerial == shownFrameSerial) return@withContext
 
                 val frameAddress = LinuxNativeBridge.nGetLatestFrameAddress(ptr)
