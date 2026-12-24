@@ -64,6 +64,9 @@ class WindowsVideoPlayerState : VideoPlayerState {
         /** How long dispose() waits for an open/seek in native code before finishing the teardown in the background. */
         private const val DISPOSE_LOCK_TIMEOUT_NS = 2_000_000_000L
 
+        /** What the native side reports for media it plays with its HLS engine (GetVideoMetadata). */
+        private const val HLS_MIME_TYPE = "application/x-mpegURL"
+
         /** Map to store volume settings for each player instance */
         private val instanceVolumes = ConcurrentHashMap<Long, Float>()
 
@@ -113,6 +116,9 @@ class WindowsVideoPlayerState : VideoPlayerState {
 
     /** Whether the user has intentionally paused the video */
     private var userPaused = false
+
+    /** Whether the native side plays the open media with its HLS engine, not with the source reader */
+    private var isHlsMedia = false
 
     /** Video player instance handle */
     private var videoPlayerInstance: Long = 0L
@@ -613,6 +619,7 @@ class WindowsVideoPlayerState : VideoPlayerState {
 
                     // Retrieve metadata using the native function
                     val retrievedMetadata = WindowsNativeBridge.getVideoMetadata(instance)
+                    isHlsMedia = retrievedMetadata?.mimeType == HLS_MIME_TYPE
                     if (retrievedMetadata != null) {
                         _metadata = retrievedMetadata
                     } else {
@@ -1343,7 +1350,7 @@ class WindowsVideoPlayerState : VideoPlayerState {
     private suspend fun waitForPlaybackState(allowInitialFrame: Boolean = false): Boolean {
         if (_isPlaying) return true
 
-        // When paused, allow the producer to read exactly one frame for display.
+        // When paused, allow the producer to read one frame for display (HLS: see below).
         if (userPaused && allowInitialFrame && !initialFrameRead.getAndSet(true)) {
             return true
         }
@@ -1362,6 +1369,9 @@ class WindowsVideoPlayerState : VideoPlayerState {
             } catch (e: CancellationException) {
                 throw e
             }
+            // The HLS engine has a frame only some time after an open or a seek: keep asking. It gives each frame
+            // once, while a read of other media decodes the next one. Not during a seek, which shows isLoading.
+            if (userPaused && allowInitialFrame && isHlsMedia && !seekInFlight.get()) return true
         }
         return false
     }
