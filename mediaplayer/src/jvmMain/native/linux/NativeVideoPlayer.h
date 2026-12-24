@@ -29,6 +29,8 @@ float nvp_get_playback_speed(VideoPlayer* p);
 
 // Frame access
 void*   nvp_get_latest_frame_address(VideoPlayer* p);
+// Grows with every frame stored in the buffer above; read it before copying the frame.
+int64_t nvp_get_frame_serial(VideoPlayer* p);
 int32_t nvp_get_frame_width(VideoPlayer* p);
 int32_t nvp_get_frame_height(VideoPlayer* p);
 int32_t nvp_set_output_size(VideoPlayer* p, int32_t width, int32_t height);

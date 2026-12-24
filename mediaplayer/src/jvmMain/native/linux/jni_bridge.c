@@ -53,6 +53,10 @@ static jlong JNICALL jni_GetLatestFrameAddress(JNIEnv* env, jclass cls, jlong ha
     return ptr ? (jlong)(uintptr_t)ptr : 0L;
 }
 
+static jlong JNICALL jni_GetFrameSerial(JNIEnv* env, jclass cls, jlong handle) {
+    return handle ? (jlong)nvp_get_frame_serial(toCtx(handle)) : 0L;
+}
+
 static jobject JNICALL jni_WrapPointer(JNIEnv* env, jclass cls, jlong address, jlong size) {
     if (!address || size <= 0) return NULL;
     return (*env)->NewDirectByteBuffer(env, (void*)(uintptr_t)(uint64_t)address, (jlong)size);
@@ -157,6 +161,7 @@ static const JNINativeMethod g_methods[] = {
     { "nSetVolume",              "(JF)V",                       (void*)jni_SetVolume },
     { "nGetVolume",              "(J)F",                        (void*)jni_GetVolume },
     { "nGetLatestFrameAddress",  "(J)J",                        (void*)jni_GetLatestFrameAddress },
+    { "nGetFrameSerial",         "(J)J",                        (void*)jni_GetFrameSerial },
     { "nWrapPointer",            "(JJ)Ljava/nio/ByteBuffer;",   (void*)jni_WrapPointer },
     { "nGetFrameWidth",          "(J)I",                        (void*)jni_GetFrameWidth },
     { "nGetFrameHeight",         "(J)I",                        (void*)jni_GetFrameHeight },

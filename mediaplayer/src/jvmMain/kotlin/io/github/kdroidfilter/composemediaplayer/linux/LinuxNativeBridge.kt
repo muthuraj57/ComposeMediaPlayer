@@ -48,6 +48,9 @@ internal object LinuxNativeBridge {
     // Frame access
     @JvmStatic external fun nGetLatestFrameAddress(handle: Long): Long
 
+    /** Grows with every frame the native side stores. */
+    @JvmStatic external fun nGetFrameSerial(handle: Long): Long
+
     @JvmStatic external fun nWrapPointer(
         address: Long,
         size: Long,

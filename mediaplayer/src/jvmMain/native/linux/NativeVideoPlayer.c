@@ -28,6 +28,7 @@ struct VideoPlayer {
     int32_t  frame_width;
     int32_t  frame_height;
     size_t   frame_size;
+    int64_t  frame_serial; // frames stored since the player was created
 
     // Output scaling
     int32_t output_width;
@@ -60,6 +61,7 @@ struct VideoPlayer {
 static void  process_bus_message(VideoPlayer* p, GstMessage* msg);
 static void* bus_thread_func(void* data);
 static GstFlowReturn on_new_sample(GstAppSink* sink, gpointer data);
+static GstFlowReturn on_new_preroll(GstAppSink* sink, gpointer data);
 static void  update_metadata_from_tags(VideoPlayer* p, GstTagList* tags);
 static void  update_stream_metadata(VideoPlayer* p);
 
@@ -199,6 +201,8 @@ VideoPlayer* nvp_create(void) {
 
     // Connect new-sample callback (called from GStreamer's streaming thread)
     g_signal_connect(p->video_sink, "new-sample", G_CALLBACK(on_new_sample), p);
+    // A paused pipeline (after an open, or a seek while paused) delivers its frame as preroll only.
+    g_signal_connect(p->video_sink, "new-preroll", G_CALLBACK(on_new_preroll), p);
 
     // Insert a queue before the appsink to decouple the decoder streaming
     // thread from frame extraction. This prevents jitter from the memcpy/mutex
@@ -265,7 +269,7 @@ void nvp_destroy(VideoPlayer* p) {
     if (!p) return;
 
     // Stop pipeline first — this flushes all streaming threads and ensures
-    // on_new_sample will no longer be called before we free resources.
+    // on_new_sample / on_new_preroll will no longer be called before we free resources.
     gst_element_set_state(p->pipeline, GST_STATE_NULL);
 
     // Now stop bus thread (no more messages will arrive after NULL state)
@@ -413,6 +417,10 @@ void* nvp_get_latest_frame_address(VideoPlayer* p) {
     return p->frame_buffer;
 }
 
+int64_t nvp_get_frame_serial(VideoPlayer* p) {
+    return p ? __atomic_load_n(&p->frame_serial, __ATOMIC_ACQUIRE) : 0;
+}
+
 int32_t nvp_get_frame_width(VideoPlayer* p) {
     return p ? p->frame_width : 0;
 }
@@ -505,13 +513,11 @@ int32_t nvp_consume_did_play_to_end(VideoPlayer* p) {
 }
 
 // ---------------------------------------------------------------------------
-// Internal: new-sample callback (called from GStreamer streaming thread)
+// Internal: new-sample / new-preroll callbacks (called from GStreamer streaming thread)
 // ---------------------------------------------------------------------------
 
-static GstFlowReturn on_new_sample(GstAppSink* sink, gpointer data) {
-    VideoPlayer* p = (VideoPlayer*)data;
-
-    GstSample* sample = gst_app_sink_pull_sample(sink);
+// Copies the sample's picture into the frame buffer. Takes ownership of the sample.
+static GstFlowReturn store_sample(VideoPlayer* p, GstSample* sample) {
     if (!sample) return GST_FLOW_OK;
 
     GstCaps* caps = gst_sample_get_caps(sample);
@@ -575,12 +581,22 @@ static GstFlowReturn on_new_sample(GstAppSink* sink, gpointer data) {
     }
 
     memcpy(p->frame_buffer, map.data, expected);
+    __atomic_add_fetch(&p->frame_serial, 1, __ATOMIC_RELEASE);
 
     pthread_mutex_unlock(&p->frame_lock);
 
     gst_buffer_unmap(buffer, &map);
     gst_sample_unref(sample);
     return GST_FLOW_OK;
+}
+
+static GstFlowReturn on_new_sample(GstAppSink* sink, gpointer data) {
+    return store_sample((VideoPlayer*)data, gst_app_sink_pull_sample(sink));
+}
+
+// When playback starts the same buffer comes again as a sample: the same picture is stored twice.
+static GstFlowReturn on_new_preroll(GstAppSink* sink, gpointer data) {
+    return store_sample((VideoPlayer*)data, gst_app_sink_pull_preroll(sink));
 }
 
 // ---------------------------------------------------------------------------

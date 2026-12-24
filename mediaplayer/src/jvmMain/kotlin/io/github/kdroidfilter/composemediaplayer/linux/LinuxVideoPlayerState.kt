@@ -64,11 +64,15 @@ class LinuxVideoPlayerState : VideoPlayerState {
     private val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var playerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var frameUpdateJob: Job? = null
+    private var pausedFrameJob: Job? = null
     private var bufferingCheckJob: Job? = null
     private var uiUpdateJob: Job? = null
 
     // State tracking
     private var lastFrameUpdateTime: Long = 0
+
+    // Native serial of the frame shown last: a paused player shows each frame once instead of at every poll.
+    @Volatile private var shownFrameSerial = 0L
 
     // False for audio-only media: no frames will arrive, so frame-based buffering detection doesn't apply.
     @Volatile private var hasVideo = true
@@ -344,6 +348,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
         }
 
         return try {
+            shownFrameSerial = 0L
             LinuxNativeBridge.nOpenUri(ptr, uri)
             pollDimensionsUntilReady(ptr)
             updateMetadata()
@@ -453,6 +458,22 @@ class LinuxVideoPlayerState : VideoPlayerState {
     private fun stopFrameUpdates() {
         frameUpdateJob?.cancel()
         frameUpdateJob = null
+        pausedFrameJob?.cancel()
+        pausedFrameJob = null
+    }
+
+    /**
+     * Keeps the picture of a player paused after playing up to date: the frame of a paused seek comes once the pipeline
+     * has it, which can take a while (HLS). No position updates, so a seek to the end doesn't end the playback.
+     */
+    private fun startPausedFrameUpdates() {
+        pausedFrameJob =
+            ioScope.launch {
+                while (isActive && hasMedia && !isPlaying) {
+                    updateFrameAsync()
+                    delay(updateInterval)
+                }
+            }
     }
 
     private fun startBufferingCheck() {
@@ -482,6 +503,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
     }
 
     private suspend fun updateFrameAsync() {
+        // The copy stays on this one-thread dispatcher: overlapping calls would close each other's bitmaps.
         withContext(frameDispatcher) {
             try {
                 val ptr = playerPtr
@@ -491,56 +513,55 @@ class LinuxVideoPlayerState : VideoPlayerState {
                 val height = LinuxNativeBridge.nGetFrameHeight(ptr)
                 if (width <= 0 || height <= 0) return@withContext
 
+                // Read before the copy: a frame stored meanwhile is then picked up by the next poll.
+                val frameSerial = LinuxNativeBridge.nGetFrameSerial(ptr)
+                if (!isPlaying && frameSerial == shownFrameSerial) return@withContext
+
                 val frameAddress = LinuxNativeBridge.nGetLatestFrameAddress(ptr)
                 if (frameAddress == 0L) return@withContext
 
                 val pixelCount = width * height
                 val frameSizeBytes = pixelCount.toLong() * 4L
-                var framePublished = false
 
-                withContext(Dispatchers.Default) {
-                    val srcBuf =
-                        LinuxNativeBridge.nWrapPointer(frameAddress, frameSizeBytes)
-                            ?: return@withContext
+                val srcBuf =
+                    LinuxNativeBridge.nWrapPointer(frameAddress, frameSizeBytes)
+                        ?: return@withContext
 
-                    // Allocate/reuse double-buffered bitmaps
-                    if (skiaBitmapA == null || skiaBitmapWidth != width || skiaBitmapHeight != height) {
-                        skiaBitmapA?.close()
-                        skiaBitmapB?.close()
+                // Allocate/reuse double-buffered bitmaps
+                if (skiaBitmapA == null || skiaBitmapWidth != width || skiaBitmapHeight != height) {
+                    skiaBitmapA?.close()
+                    skiaBitmapB?.close()
 
-                        val imageInfo = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
-                        skiaBitmapA = Bitmap().apply { allocPixels(imageInfo) }
-                        skiaBitmapB = Bitmap().apply { allocPixels(imageInfo) }
-                        skiaBitmapWidth = width
-                        skiaBitmapHeight = height
-                        nextSkiaBitmapA = true
-                    }
-
-                    val targetBitmap = if (nextSkiaBitmapA) skiaBitmapA!! else skiaBitmapB!!
-                    nextSkiaBitmapA = !nextSkiaBitmapA
-
-                    val pixmap = targetBitmap.peekPixels() ?: return@withContext
-                    val pixelsAddr = pixmap.addr
-                    if (pixelsAddr == 0L) return@withContext
-
-                    // Native-to-native copy: frame buffer -> Skia bitmap pixels
-                    srcBuf.rewind()
-                    val destRowBytes = pixmap.rowBytes
-                    val destSizeBytes = destRowBytes.toLong() * height.toLong()
-                    val destBuf =
-                        LinuxNativeBridge.nWrapPointer(pixelsAddr, destSizeBytes)
-                            ?: return@withContext
-                    copyBgraFrame(srcBuf, destBuf, width, height, destRowBytes)
-
-                    _currentFrameState.value = targetBitmap.asComposeImageBitmap()
-                    framePublished = true
+                    val imageInfo = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
+                    skiaBitmapA = Bitmap().apply { allocPixels(imageInfo) }
+                    skiaBitmapB = Bitmap().apply { allocPixels(imageInfo) }
+                    skiaBitmapWidth = width
+                    skiaBitmapHeight = height
+                    nextSkiaBitmapA = true
                 }
 
-                if (framePublished) {
-                    lastFrameUpdateTime = System.currentTimeMillis()
-                    if (isLoading && !seekInProgress) {
-                        withContext(Dispatchers.Main) { isLoading = false }
-                    }
+                val targetBitmap = if (nextSkiaBitmapA) skiaBitmapA!! else skiaBitmapB!!
+                nextSkiaBitmapA = !nextSkiaBitmapA
+
+                val pixmap = targetBitmap.peekPixels() ?: return@withContext
+                val pixelsAddr = pixmap.addr
+                if (pixelsAddr == 0L) return@withContext
+
+                // Native-to-native copy: frame buffer -> Skia bitmap pixels
+                srcBuf.rewind()
+                val destRowBytes = pixmap.rowBytes
+                val destSizeBytes = destRowBytes.toLong() * height.toLong()
+                val destBuf =
+                    LinuxNativeBridge.nWrapPointer(pixelsAddr, destSizeBytes)
+                        ?: return@withContext
+                copyBgraFrame(srcBuf, destBuf, width, height, destRowBytes)
+
+                _currentFrameState.value = targetBitmap.asComposeImageBitmap()
+
+                shownFrameSerial = frameSerial
+                lastFrameUpdateTime = System.currentTimeMillis()
+                if (isLoading && !seekInProgress) {
+                    withContext(Dispatchers.Main) { isLoading = false }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -665,6 +686,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
             updateFrameAsync()
             stopFrameUpdates()
             stopBufferingCheck()
+            startPausedFrameUpdates()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             linuxLogger.e { "Error in pauseInBackground: ${e.message}" }
@@ -675,6 +697,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
         ioScope.launch {
             pauseInBackground()
             if (hasMedia) seekToAsync(0f)
+            pausedFrameJob?.cancelAndJoin()
             withContext(Dispatchers.Main) {
                 hasMedia = false
                 isLoading = false
