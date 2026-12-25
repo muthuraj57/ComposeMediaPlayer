@@ -258,10 +258,9 @@ void HLSPlayer::ReleaseTextures() {
     m_pStagingTexture.Reset();
 }
 
-// After a seek made while an HLS video is still loading its start, a later seek back can hang for good: the engine
-// asks for the sound's first segment, never for the picture's, and stays "seeking" without a further byte. The fault
-// is inside the engine; the same seek asked again gets through. A slow network is not that: a silence counts only
-// when it is longer than the whole open of this video took. Once per seek, and only while playing.
+// Engine fault: after a seek made while the video was still loading its start, a later seek back can stay "seeking"
+// for good, without a further byte. The same seek asked again gets through. Once per seek, only while playing, and
+// only after a silence longer than this video's whole open, so that a slow network doesn't count as stuck.
 void HLSPlayer::ReseekIfStuck() {
     if (m_pEngine->IsPaused() || !m_pEngine->IsSeeking() || !std::isfinite(m_pEngine->GetDuration())) {
         m_quietSince = 0;
@@ -283,7 +282,9 @@ void HLSPlayer::ReseekIfStuck() {
     } else if (now - m_quietSince > std::max<ULONGLONG>(1000, m_openMs)) {
         HLS_LOG("Seek stuck: asked again");
         m_reseeked = true;
-        m_pEngine->SetCurrentTime(m_pEngine->GetCurrentTime());
+        // While seeking, GetCurrentTime() is already the position asked for, not the one before the seek.
+        const HRESULT hr = m_pEngine->SetCurrentTime(m_pEngine->GetCurrentTime());
+        if (FAILED(hr)) HLS_LOG("Second seek failed: 0x%08x", (unsigned)hr);
     }
 }
 
@@ -375,7 +376,8 @@ HRESULT HLSPlayer::Seek(LONGLONG position100ns) {
     m_lastPts = -1;
     m_quietSince = 0;
     m_reseeked = false;
-    m_pEngine->SetCurrentTime(seconds);
+    const HRESULT hr = m_pEngine->SetCurrentTime(seconds);
+    if (FAILED(hr)) HLS_LOG("Seek failed: 0x%08x", (unsigned)hr);
     return S_OK;
 }
 
