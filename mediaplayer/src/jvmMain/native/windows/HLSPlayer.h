@@ -71,6 +71,13 @@ private:
     UINT32 m_outputHeight = 0;
 
     LONGLONG m_lastPts = -1;
+
+    // For ReseekIfStuck(). Used under the caller's read lock only (ReadFrame, Seek), m_openMs also by Open.
+    ULONGLONG m_openMs = 0;       // how long Open took
+    ULONGLONG m_seekBytes = 0;    // downloaded when m_quietSince was set
+    ULONGLONG m_quietSince = 0;   // 0 = not watching a seek
+    bool      m_reseeked = false;
+
     std::atomic<bool> m_bReady{false};
     std::atomic<bool> m_bEOF{false};
     std::atomic<bool> m_bError{false};
@@ -82,4 +89,5 @@ private:
     UINT32  EffectiveHeight() const { return m_outputHeight > 0 ? m_outputHeight : m_nativeHeight; }
     HRESULT EnsureTextures(UINT32 w, UINT32 h);
     void    ReleaseTextures();
+    void    ReseekIfStuck();
 };

@@ -122,6 +122,8 @@ HRESULT HLSPlayer::Open(const wchar_t* url, DWORD timeoutMs) {
     m_bError.store(false);
     m_bReady.store(false);
     m_lastPts = -1;
+    m_quietSince = 0;
+    const ULONGLONG openedAt = GetTickCount64();
 
     if (!m_hReadyEvent)
         m_hReadyEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -176,6 +178,7 @@ HRESULT HLSPlayer::Open(const wchar_t* url, DWORD timeoutMs) {
         m_nativeWidth  = w;
         m_nativeHeight = h;
     }
+    m_openMs = GetTickCount64() - openedAt;
     HLS_LOG("Opened: %ux%u", w, h);
     return S_OK;
 }
@@ -255,6 +258,35 @@ void HLSPlayer::ReleaseTextures() {
     m_pStagingTexture.Reset();
 }
 
+// After a seek made while an HLS video is still loading its start, a later seek back can hang for good: the engine
+// asks for the sound's first segment, never for the picture's, and stays "seeking" without a further byte. The fault
+// is inside the engine; the same seek asked again gets through. A slow network is not that: a silence counts only
+// when it is longer than the whole open of this video took. Once per seek, and only while playing.
+void HLSPlayer::ReseekIfStuck() {
+    if (m_pEngine->IsPaused() || !m_pEngine->IsSeeking() || !std::isfinite(m_pEngine->GetDuration())) {
+        m_quietSince = 0;
+        m_reseeked = false;
+        return;
+    }
+    if (m_reseeked) return;
+
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    if (FAILED(m_pEngine->GetStatistics(MF_MEDIA_ENGINE_STATISTIC_BYTES_DOWNLOADED, &value))) return;
+    const ULONGLONG bytes = value.vt == VT_UI8 ? value.uhVal.QuadPart : value.ulVal;
+    PropVariantClear(&value);
+
+    const ULONGLONG now = GetTickCount64();
+    if (m_quietSince == 0 || bytes != m_seekBytes) {
+        m_seekBytes = bytes;
+        m_quietSince = now;
+    } else if (now - m_quietSince > std::max<ULONGLONG>(1000, m_openMs)) {
+        HLS_LOG("Seek stuck: asked again");
+        m_reseeked = true;
+        m_pEngine->SetCurrentTime(m_pEngine->GetCurrentTime());
+    }
+}
+
 HRESULT HLSPlayer::ReadFrame(BYTE** ppData, DWORD* pDataSize) {
     if (!ppData || !pDataSize) return E_INVALIDARG;
     *ppData = nullptr;
@@ -263,6 +295,7 @@ HRESULT HLSPlayer::ReadFrame(BYTE** ppData, DWORD* pDataSize) {
     if (!m_pEngine || !m_bReady.load()) return S_OK;
     if (m_bEOF.load()) return S_FALSE;
     if (!m_pEngine->HasVideo()) return S_OK;
+    ReseekIfStuck();
 
     LONGLONG pts = 0;
     HRESULT hr = m_pEngine->OnVideoStreamTick(&pts);
@@ -340,6 +373,8 @@ HRESULT HLSPlayer::Seek(LONGLONG position100ns) {
     double seconds = position100ns / 10000000.0;
     m_bEOF.store(false);
     m_lastPts = -1;
+    m_quietSince = 0;
+    m_reseeked = false;
     m_pEngine->SetCurrentTime(seconds);
     return S_OK;
 }
