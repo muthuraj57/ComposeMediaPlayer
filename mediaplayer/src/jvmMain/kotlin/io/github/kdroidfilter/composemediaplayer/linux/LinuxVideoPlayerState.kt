@@ -730,6 +730,8 @@ class LinuxVideoPlayerState : VideoPlayerState {
                 seekInProgress = true
                 targetSeekTime = seekTime.toDouble()
                 sliderPos = value
+                // A player paused after playing gets no position updates.
+                _positionText.value = formatTime(seekTime)
             }
 
             lastFrameUpdateTime = System.currentTimeMillis()

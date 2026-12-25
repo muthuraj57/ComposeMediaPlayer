@@ -54,6 +54,17 @@ class LinuxPausedFrameTest {
             state.assertShows("blue")
         }
 
+    @Test
+    fun aPausedSeekAfterPlayingMovesTheTimeLabel() =
+        withVideo(InitialPlayerState.PLAY) { state ->
+            state.assertShows("red")
+            state.pause()
+            assertTrue(waitUntil(5_000) { !state.isPlaying })
+            state.seekTo(HlsVodServer.sliderPos(9f))
+            waitUntil(5_000) { state.positionText == "00:09" }
+            assertEquals("00:09", state.positionText)
+        }
+
     private suspend fun LinuxVideoPlayerState.assertShows(color: String) {
         waitUntil(10_000) { currentFrameState.value.shownColor() == color }
         assertEquals(color, currentFrameState.value.shownColor())
