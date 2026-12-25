@@ -53,6 +53,10 @@ static jlong JNICALL jni_GetLatestFrameAddress(JNIEnv* env, jclass cls, jlong ha
     return ptr ? (jlong)(uintptr_t)ptr : 0L;
 }
 
+static jlong JNICALL jni_GetFrameSerial(JNIEnv* env, jclass cls, jlong handle) {
+    return handle ? (jlong)nvp_get_frame_serial(toCtx(handle)) : 0L;
+}
+
 static jobject JNICALL jni_WrapPointer(JNIEnv* env, jclass cls, jlong address, jlong size) {
     if (!address || size <= 0) return NULL;
     return (*env)->NewDirectByteBuffer(env, (void*)(uintptr_t)(uint64_t)address, (jlong)size);
@@ -103,6 +107,19 @@ static jstring JNICALL jni_GetVideoTitle(JNIEnv* env, jclass cls, jlong handle) 
     return result;
 }
 
+static jint JNICALL jni_GetVideoStreamCount(JNIEnv* env, jclass cls, jlong handle) {
+    return handle ? (jint)nvp_get_video_stream_count(toCtx(handle)) : -1;
+}
+
+static jstring JNICALL jni_ConsumeError(JNIEnv* env, jclass cls, jlong handle) {
+    if (!handle) return NULL;
+    char* s = nvp_consume_error(toCtx(handle));
+    if (!s) return NULL;
+    jstring result = (*env)->NewStringUTF(env, s);
+    free(s);
+    return result;
+}
+
 static jlong JNICALL jni_GetVideoBitrate(JNIEnv* env, jclass cls, jlong handle) {
     return handle ? (jlong)nvp_get_bitrate(toCtx(handle)) : 0L;
 }
@@ -144,6 +161,7 @@ static const JNINativeMethod g_methods[] = {
     { "nSetVolume",              "(JF)V",                       (void*)jni_SetVolume },
     { "nGetVolume",              "(J)F",                        (void*)jni_GetVolume },
     { "nGetLatestFrameAddress",  "(J)J",                        (void*)jni_GetLatestFrameAddress },
+    { "nGetFrameSerial",         "(J)J",                        (void*)jni_GetFrameSerial },
     { "nWrapPointer",            "(JJ)Ljava/nio/ByteBuffer;",   (void*)jni_WrapPointer },
     { "nGetFrameWidth",          "(J)I",                        (void*)jni_GetFrameWidth },
     { "nGetFrameHeight",         "(J)I",                        (void*)jni_GetFrameHeight },
@@ -161,6 +179,8 @@ static const JNINativeMethod g_methods[] = {
     { "nGetAudioSampleRate",     "(J)I",                        (void*)jni_GetAudioSampleRate },
     { "nGetFrameRate",           "(J)F",                        (void*)jni_GetFrameRate },
     { "nConsumeDidPlayToEnd",    "(J)Z",                        (void*)jni_ConsumeDidPlayToEnd },
+    { "nGetVideoStreamCount",    "(J)I",                        (void*)jni_GetVideoStreamCount },
+    { "nConsumeError",           "(J)Ljava/lang/String;",       (void*)jni_ConsumeError },
 };
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {

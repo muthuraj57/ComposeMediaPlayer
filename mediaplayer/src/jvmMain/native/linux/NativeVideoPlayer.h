@@ -29,6 +29,8 @@ float nvp_get_playback_speed(VideoPlayer* p);
 
 // Frame access
 void*   nvp_get_latest_frame_address(VideoPlayer* p);
+// Grows with every frame stored in the buffer above; read it before copying the frame.
+int64_t nvp_get_frame_serial(VideoPlayer* p);
 int32_t nvp_get_frame_width(VideoPlayer* p);
 int32_t nvp_get_frame_height(VideoPlayer* p);
 int32_t nvp_set_output_size(VideoPlayer* p, int32_t width, int32_t height);
@@ -47,6 +49,12 @@ float   nvp_get_frame_rate(VideoPlayer* p);
 
 // End-of-stream notification (consumes the flag)
 int32_t nvp_consume_did_play_to_end(VideoPlayer* p);
+
+// Stream info and errors
+// Number of video streams, or -1 while the pipeline is not prerolled yet (0 = audio-only).
+int32_t nvp_get_video_stream_count(VideoPlayer* p);
+// Last GStreamer error since the previous call (caller frees), or NULL.
+char*   nvp_consume_error(VideoPlayer* p);
 
 #ifdef __cplusplus
 }

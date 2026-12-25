@@ -49,9 +49,15 @@ STDMETHODIMP HLSPlayer::EventNotify(DWORD event, DWORD_PTR param1, DWORD param2)
     switch (event) {
     case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
     case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE: {
-        if (m_pEngine) {
+        // Close() may take the engine away on another thread meanwhile.
+        ComPtr<IMFMediaEngineEx> engine;
+        {
+            VideoPlayerUtils::ScopedLock lock(m_cs);
+            engine = m_pEngine;
+        }
+        if (engine) {
             DWORD w = 0, h = 0;
-            m_pEngine->GetNativeVideoSize(&w, &h);
+            engine->GetNativeVideoSize(&w, &h);
             if (w > 0 && h > 0) {
                 VideoPlayerUtils::ScopedLock lock(m_cs);
                 m_nativeWidth  = w;
@@ -116,6 +122,8 @@ HRESULT HLSPlayer::Open(const wchar_t* url, DWORD timeoutMs) {
     m_bError.store(false);
     m_bReady.store(false);
     m_lastPts = -1;
+    m_quietSince = 0;
+    const ULONGLONG openedAt = GetTickCount64();
 
     if (!m_hReadyEvent)
         m_hReadyEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -170,15 +178,18 @@ HRESULT HLSPlayer::Open(const wchar_t* url, DWORD timeoutMs) {
         m_nativeWidth  = w;
         m_nativeHeight = h;
     }
+    m_openMs = GetTickCount64() - openedAt;
     HLS_LOG("Opened: %ux%u", w, h);
     return S_OK;
 }
 
 void HLSPlayer::Close() {
-    if (m_pEngine) {
-        m_pEngine->Shutdown();
-        m_pEngine.Reset();
+    ComPtr<IMFMediaEngineEx> engine;
+    {
+        VideoPlayerUtils::ScopedLock lock(m_cs);
+        engine.Swap(m_pEngine);
     }
+    if (engine) engine->Shutdown();
     ReleaseTextures();
 
     m_frameBuffer.clear();
@@ -186,7 +197,7 @@ void HLSPlayer::Close() {
 
     m_pContext.Reset();
     m_pDevice.Reset();
-    m_hReadyEvent.Reset();
+    // m_hReadyEvent stays until the destructor: an engine event may still be in EventNotify.
 
     m_nativeWidth = m_nativeHeight = 0;
     m_outputWidth = m_outputHeight = 0;
@@ -247,6 +258,36 @@ void HLSPlayer::ReleaseTextures() {
     m_pStagingTexture.Reset();
 }
 
+// Engine fault: after a seek made while the video was still loading its start, a later seek back can stay "seeking"
+// for good, without a further byte. The same seek asked again gets through. Once per seek, only while playing, and
+// only after a silence longer than this video's whole open, so that a slow network doesn't count as stuck.
+void HLSPlayer::ReseekIfStuck() {
+    if (m_pEngine->IsPaused() || !m_pEngine->IsSeeking() || !std::isfinite(m_pEngine->GetDuration())) {
+        m_quietSince = 0;
+        m_reseeked = false;
+        return;
+    }
+    if (m_reseeked) return;
+
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    if (FAILED(m_pEngine->GetStatistics(MF_MEDIA_ENGINE_STATISTIC_BYTES_DOWNLOADED, &value))) return;
+    const ULONGLONG bytes = value.vt == VT_UI8 ? value.uhVal.QuadPart : value.ulVal;
+    PropVariantClear(&value);
+
+    const ULONGLONG now = GetTickCount64();
+    if (m_quietSince == 0 || bytes != m_seekBytes) {
+        m_seekBytes = bytes;
+        m_quietSince = now;
+    } else if (now - m_quietSince > std::max<ULONGLONG>(1000, m_openMs)) {
+        HLS_LOG("Seek stuck: asked again");
+        m_reseeked = true;
+        // While seeking, GetCurrentTime() is already the position asked for, not the one before the seek.
+        const HRESULT hr = m_pEngine->SetCurrentTime(m_pEngine->GetCurrentTime());
+        if (FAILED(hr)) HLS_LOG("Second seek failed: 0x%08x", (unsigned)hr);
+    }
+}
+
 HRESULT HLSPlayer::ReadFrame(BYTE** ppData, DWORD* pDataSize) {
     if (!ppData || !pDataSize) return E_INVALIDARG;
     *ppData = nullptr;
@@ -255,6 +296,7 @@ HRESULT HLSPlayer::ReadFrame(BYTE** ppData, DWORD* pDataSize) {
     if (!m_pEngine || !m_bReady.load()) return S_OK;
     if (m_bEOF.load()) return S_FALSE;
     if (!m_pEngine->HasVideo()) return S_OK;
+    ReseekIfStuck();
 
     LONGLONG pts = 0;
     HRESULT hr = m_pEngine->OnVideoStreamTick(&pts);
@@ -332,7 +374,10 @@ HRESULT HLSPlayer::Seek(LONGLONG position100ns) {
     double seconds = position100ns / 10000000.0;
     m_bEOF.store(false);
     m_lastPts = -1;
-    m_pEngine->SetCurrentTime(seconds);
+    m_quietSince = 0;
+    m_reseeked = false;
+    const HRESULT hr = m_pEngine->SetCurrentTime(seconds);
+    if (FAILED(hr)) HLS_LOG("Seek failed: 0x%08x", (unsigned)hr);
     return S_OK;
 }
 

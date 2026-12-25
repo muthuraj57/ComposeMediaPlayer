@@ -64,11 +64,18 @@ class LinuxVideoPlayerState : VideoPlayerState {
     private val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var playerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var frameUpdateJob: Job? = null
+    private var pausedFrameJob: Job? = null
     private var bufferingCheckJob: Job? = null
     private var uiUpdateJob: Job? = null
 
     // State tracking
     private var lastFrameUpdateTime: Long = 0
+
+    // Native serial of the frame shown last: a paused player shows each frame once instead of at every poll.
+    @Volatile private var shownFrameSerial = 0L
+
+    // False for audio-only media: no frames will arrive, so frame-based buffering detection doesn't apply.
+    @Volatile private var hasVideo = true
     private var seekInProgress = false
     private var targetSeekTime: Double? = null
 
@@ -272,7 +279,8 @@ class LinuxVideoPlayerState : VideoPlayerState {
                     linuxLogger.e { "Failed to open URI" }
                     withContext(Dispatchers.Main) {
                         isLoading = false
-                        error = VideoPlayerError.SourceError("Failed to open media source")
+                        // Keep the specific error openMediaUri may have set.
+                        if (error == null) error = VideoPlayerError.SourceError("Failed to open media source")
                     }
                 }
             } catch (e: Exception) {
@@ -340,6 +348,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
         }
 
         return try {
+            shownFrameSerial = 0L
             LinuxNativeBridge.nOpenUri(ptr, uri)
             pollDimensionsUntilReady(ptr)
             updateMetadata()
@@ -355,11 +364,20 @@ class LinuxVideoPlayerState : VideoPlayerState {
         ptr: Long,
         maxAttempts: Int = 20,
     ) {
+        hasVideo = true
         for (attempt in 1..maxAttempts) {
             val width = LinuxNativeBridge.nGetFrameWidth(ptr)
             val height = LinuxNativeBridge.nGetFrameHeight(ptr)
             if (width > 0 && height > 0) {
                 linuxLogger.d { "Dimensions validated (w=$width, h=$height) after $attempt attempts" }
+                return
+            }
+            // A source that fails to preroll (unreachable, unsupported, missing decoder) never gets dimensions either.
+            LinuxNativeBridge.nConsumeError(ptr)?.let { throw IllegalStateException(it) }
+            // Audio-only media never gets dimensions: stop waiting once the pipeline knows there is no video stream.
+            if (LinuxNativeBridge.nGetVideoStreamCount(ptr) == 0) {
+                linuxLogger.d { "Audio-only media (no video stream)" }
+                hasVideo = false
                 return
             }
             linuxLogger.d { "Dimensions not ready yet (attempt $attempt/$maxAttempts)" }
@@ -440,6 +458,22 @@ class LinuxVideoPlayerState : VideoPlayerState {
     private fun stopFrameUpdates() {
         frameUpdateJob?.cancel()
         frameUpdateJob = null
+        pausedFrameJob?.cancel()
+        pausedFrameJob = null
+    }
+
+    /**
+     * Keeps the picture of a player paused after playing up to date: the frame of a paused seek comes once the pipeline
+     * has it, which can take a while (HLS). No position updates, so a seek to the end doesn't end the playback.
+     */
+    private fun startPausedFrameUpdates() {
+        pausedFrameJob =
+            ioScope.launch {
+                while (isActive && hasMedia && !isPlaying) {
+                    updateFrameAsync()
+                    delay(updateInterval)
+                }
+            }
     }
 
     private fun startBufferingCheck() {
@@ -455,7 +489,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
     }
 
     private suspend fun checkBufferingState() {
-        if (isPlaying && !isLoading) {
+        if (isPlaying && !isLoading && hasVideo) {
             val timeSinceLastFrame = System.currentTimeMillis() - lastFrameUpdateTime
             if (timeSinceLastFrame > bufferingTimeoutThreshold) {
                 withContext(Dispatchers.Main) { isLoading = true }
@@ -469,65 +503,66 @@ class LinuxVideoPlayerState : VideoPlayerState {
     }
 
     private suspend fun updateFrameAsync() {
+        // The copy stays on this one-thread dispatcher: overlapping calls would close each other's bitmaps.
         withContext(frameDispatcher) {
             try {
                 val ptr = playerPtr
                 if (ptr == 0L) return@withContext
 
+                // Read before the size and the copy: a frame stored meanwhile is then picked up by the next poll.
+                val frameSerial = LinuxNativeBridge.nGetFrameSerial(ptr)
+
                 val width = LinuxNativeBridge.nGetFrameWidth(ptr)
                 val height = LinuxNativeBridge.nGetFrameHeight(ptr)
                 if (width <= 0 || height <= 0) return@withContext
+
+                if (!isPlaying && frameSerial == shownFrameSerial) return@withContext
 
                 val frameAddress = LinuxNativeBridge.nGetLatestFrameAddress(ptr)
                 if (frameAddress == 0L) return@withContext
 
                 val pixelCount = width * height
                 val frameSizeBytes = pixelCount.toLong() * 4L
-                var framePublished = false
 
-                withContext(Dispatchers.Default) {
-                    val srcBuf =
-                        LinuxNativeBridge.nWrapPointer(frameAddress, frameSizeBytes)
-                            ?: return@withContext
+                val srcBuf =
+                    LinuxNativeBridge.nWrapPointer(frameAddress, frameSizeBytes)
+                        ?: return@withContext
 
-                    // Allocate/reuse double-buffered bitmaps
-                    if (skiaBitmapA == null || skiaBitmapWidth != width || skiaBitmapHeight != height) {
-                        skiaBitmapA?.close()
-                        skiaBitmapB?.close()
+                // Allocate/reuse double-buffered bitmaps
+                if (skiaBitmapA == null || skiaBitmapWidth != width || skiaBitmapHeight != height) {
+                    skiaBitmapA?.close()
+                    skiaBitmapB?.close()
 
-                        val imageInfo = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
-                        skiaBitmapA = Bitmap().apply { allocPixels(imageInfo) }
-                        skiaBitmapB = Bitmap().apply { allocPixels(imageInfo) }
-                        skiaBitmapWidth = width
-                        skiaBitmapHeight = height
-                        nextSkiaBitmapA = true
-                    }
-
-                    val targetBitmap = if (nextSkiaBitmapA) skiaBitmapA!! else skiaBitmapB!!
-                    nextSkiaBitmapA = !nextSkiaBitmapA
-
-                    val pixmap = targetBitmap.peekPixels() ?: return@withContext
-                    val pixelsAddr = pixmap.addr
-                    if (pixelsAddr == 0L) return@withContext
-
-                    // Native-to-native copy: frame buffer -> Skia bitmap pixels
-                    srcBuf.rewind()
-                    val destRowBytes = pixmap.rowBytes
-                    val destSizeBytes = destRowBytes.toLong() * height.toLong()
-                    val destBuf =
-                        LinuxNativeBridge.nWrapPointer(pixelsAddr, destSizeBytes)
-                            ?: return@withContext
-                    copyBgraFrame(srcBuf, destBuf, width, height, destRowBytes)
-
-                    _currentFrameState.value = targetBitmap.asComposeImageBitmap()
-                    framePublished = true
+                    val imageInfo = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
+                    skiaBitmapA = Bitmap().apply { allocPixels(imageInfo) }
+                    skiaBitmapB = Bitmap().apply { allocPixels(imageInfo) }
+                    skiaBitmapWidth = width
+                    skiaBitmapHeight = height
+                    nextSkiaBitmapA = true
                 }
 
-                if (framePublished) {
-                    lastFrameUpdateTime = System.currentTimeMillis()
-                    if (isLoading && !seekInProgress) {
-                        withContext(Dispatchers.Main) { isLoading = false }
-                    }
+                val targetBitmap = if (nextSkiaBitmapA) skiaBitmapA!! else skiaBitmapB!!
+                nextSkiaBitmapA = !nextSkiaBitmapA
+
+                val pixmap = targetBitmap.peekPixels() ?: return@withContext
+                val pixelsAddr = pixmap.addr
+                if (pixelsAddr == 0L) return@withContext
+
+                // Native-to-native copy: frame buffer -> Skia bitmap pixels
+                srcBuf.rewind()
+                val destRowBytes = pixmap.rowBytes
+                val destSizeBytes = destRowBytes.toLong() * height.toLong()
+                val destBuf =
+                    LinuxNativeBridge.nWrapPointer(pixelsAddr, destSizeBytes)
+                        ?: return@withContext
+                copyBgraFrame(srcBuf, destBuf, width, height, destRowBytes)
+
+                _currentFrameState.value = targetBitmap.asComposeImageBitmap()
+
+                shownFrameSerial = frameSerial
+                lastFrameUpdateTime = System.currentTimeMillis()
+                if (isLoading && !seekInProgress) {
+                    withContext(Dispatchers.Main) { isLoading = false }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -539,10 +574,16 @@ class LinuxVideoPlayerState : VideoPlayerState {
     private suspend fun updatePositionAsync() {
         if (!hasMedia || userDragging) return
         try {
-            val duration = getDurationSafely()
-            if (duration <= 0) return
+            if (reportPendingError()) return
 
+            val duration = getDurationSafely()
             val current = getPositionSafely()
+            if (duration <= 0) {
+                // Unknown duration (e.g. raw ADTS AAC): still show the position and detect the end of media.
+                withContext(Dispatchers.Main) { _positionText.value = formatTime(current) }
+                checkLoopingAsync(current, duration)
+                return
+            }
 
             withContext(Dispatchers.Main) {
                 _positionText.value = formatTime(current)
@@ -565,6 +606,19 @@ class LinuxVideoPlayerState : VideoPlayerState {
             if (e is CancellationException) throw e
             linuxLogger.e { "Error in updatePositionAsync: ${e.message}" }
         }
+    }
+
+    /** Surfaces a GStreamer error (e.g. a missing decoder or a network failure) as the player error. */
+    private suspend fun reportPendingError(): Boolean {
+        val ptr = playerPtr
+        if (ptr == 0L) return false
+        val message = LinuxNativeBridge.nConsumeError(ptr) ?: return false
+        linuxLogger.e { "Playback error: $message" }
+        // Set the error before pausing: pausing cancels the frame update job this usually runs in.
+        setPlayerError(VideoPlayerError.SourceError(message))
+        withContext(Dispatchers.Main) { isPlaying = false }
+        pauseInBackground()
+        return true
     }
 
     private suspend fun checkLoopingAsync(
@@ -633,6 +687,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
             updateFrameAsync()
             stopFrameUpdates()
             stopBufferingCheck()
+            startPausedFrameUpdates()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             linuxLogger.e { "Error in pauseInBackground: ${e.message}" }
@@ -643,6 +698,7 @@ class LinuxVideoPlayerState : VideoPlayerState {
         ioScope.launch {
             pauseInBackground()
             if (hasMedia) seekToAsync(0f)
+            pausedFrameJob?.cancelAndJoin()
             withContext(Dispatchers.Main) {
                 hasMedia = false
                 isLoading = false
@@ -674,6 +730,8 @@ class LinuxVideoPlayerState : VideoPlayerState {
                 seekInProgress = true
                 targetSeekTime = seekTime.toDouble()
                 sliderPos = value
+                // A player paused after playing gets no position updates.
+                _positionText.value = formatTime(seekTime)
             }
 
             lastFrameUpdateTime = System.currentTimeMillis()
@@ -713,9 +771,8 @@ class LinuxVideoPlayerState : VideoPlayerState {
     }
 
     override fun clearError() {
-        runBlocking {
-            withContext(Dispatchers.Main) { error = null }
-        }
+        // Snapshot state can be written from any thread; blocking on Main deadlocked when called from the UI thread.
+        error = null
     }
 
     override fun toggleFullscreen() {
